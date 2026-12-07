@@ -40,9 +40,9 @@ s=p.read_text().replace('        using Context =','''
             int phase=*(int*)data;
             std::string name=ggml_get_name(t);
             std::string w=t->op==GGML_OP_MUL_MAT ? ggml_get_name(t->src[0]) : "";
-            if(ask) return t->type==GGML_TYPE_F32 && (w.rfind("blk.0.",0)==0 || name.ends_with("-0") || name=="l_out-1" || name=="result_norm" || name=="result_output");
+            if(ask) return t->type==GGML_TYPE_F32 && (w.rfind("blk.",0)==0 || name.ends_with("-0") || name.rfind("Qcur",0)==0 || name.rfind("Kcur",0)==0 || name.rfind("ffn_swiglu-",0)==0 || name.rfind("kqv_out-",0)==0 || name.rfind("ffn_inp-",0)==0 || name.rfind("ffn_norm-",0)==0 || name.rfind("attn_norm-",0)==0 || name.rfind("l_out-",0)==0 || name=="result_norm" || name=="result_output");
             if(t->type!=GGML_TYPE_F32 || !ggml_is_contiguous(t))return true;
-            if(w.rfind("blk.0.",0)==0) name=w;
+            if(w.rfind("blk.",0)==0) name=w;
             if(name=="result_output") return true;
             std::string path="/tmp/oracle/"+std::to_string(phase)+"-"+name+"-"+ggml_op_name(t->op);
             std::vector<float> vals(ggml_nelements(t));
