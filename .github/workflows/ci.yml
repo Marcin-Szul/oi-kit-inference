@@ -1,5 +1,5 @@
 name: CI
-run-name: Issue 166 native x86-64 x86 reference reductions for attention and SwiGLU
+run-name: Issue 166 native x86-64 Q4_K superblock trace
 on: workflow_dispatch
 permissions:
   contents: read
@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: cf3f31a9b2bdf33abcd1e9bc8a90eebf6486298c
+          ref: a406fd8cf66a1e8b6dc11f2b5c056b5f1fa3f9b1
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -35,36 +35,6 @@ jobs:
           cd "$RUNNER_TEMP"
           curl --fail --location --silent --show-error --retry 4 -o qwen.gguf 'https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF/resolve/7bcae0bc7b0606f1e948f8cdb31b98a2c10635db/Qwen_Qwen3-0.6B-Q4_K_M.gguf?download=true'
           echo '9acfc1e001311f34b4252001b626f2e466d592a42065f66571bff3790d4e1b14  qwen.gguf' | sha256sum --check
-      - name: Build the PR acceptance driver
-        id: build
-        run: |
-          python3 investigation/trace166.py
-          python3 investigation/candidate166.py
-          python3 investigation/next166.py
-          python3 investigation/floats166.py
-          probe="$RUNNER_TEMP/probe"
-          mkdir -p "$probe/src/bin"
-          ln -s "$GITHUB_WORKSPACE/comparison-tools/dot_probe.rs" "$probe/src/bin/dot_probe.rs"
-          ln -s "$GITHUB_WORKSPACE/comparison-tools/diagnostic.rs" "$probe/src/main.rs"
-          cp Cargo.lock "$probe/Cargo.lock"
-          cat > "$probe/Cargo.toml" <<MANIFEST
-          [package]
-          name = "candle-speculation-acceptance"
-          version = "0.1.0"
-          edition = "2021"
-          [dependencies]
-          oi-kit-inference = { path = "$GITHUB_WORKSPACE/oi-kit-inference", default-features = false, features = ["tensor-capture"] }
-          oi-kit-inference-backend-candle = { path = "$GITHUB_WORKSPACE/oi-kit-inference-backend-candle" }
-          oi-kit-inference-core = { path = "$GITHUB_WORKSPACE/oi-kit-inference-core" }
-          serde_json = "1"
-          candle-core = { version = "=0.11.1", default-features = false }
-          MANIFEST
-          cargo build --release --manifest-path "$probe/Cargo.toml"
-      - name: Capture the five native target-only rows
-        run: |
-          "$RUNNER_TEMP/probe/target/release/candle-speculation-acceptance" "$RUNNER_TEMP/qwen.gguf" "$RUNNER_TEMP/results/candle"
-      - name: Compare Q4_K and Q6_K products with an FP64 sum on the same quantized operands
-        run: '"$RUNNER_TEMP/probe/target/release/dot_probe"'
       - name: Compare against the pinned llama.cpp implementation
         run: |
           root="$RUNNER_TEMP/ref"
@@ -74,47 +44,15 @@ jobs:
           echo '9b291e4bc2d10c43cd8dec16d49b6104cb3cb125f596ec380a753a5db1d965dd  llama.crate' | sha256sum --check
           tar xf llama.crate
           src="$root/llama-cpp-sys-2-0.1.146/llama.cpp"
+          mkdir -p /tmp/oracle
+          python3 "$GITHUB_WORKSPACE/investigation/oracle.py" "$src" "$GITHUB_WORKSPACE"
           cmake -S "$src" -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_BLAS=OFF -DGGML_METAL=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DBUILD_SHARED_LIBS=ON
           cmake --build build --target llama -j 4
-          c++ -std=c++17 -O2 -I"$src/include" -I"$src/ggml/include" "$GITHUB_WORKSPACE/validation/gguf_reference.cpp" -L"$root/build/bin" -Wl,-rpath,"$root/build/bin" -lllama -lggml-base -o reference
-          ./reference "$RUNNER_TEMP/qwen.gguf" "$RUNNER_TEMP/results/reference.safetensors" "$(cat "$RUNNER_TEMP/results/candle/prompt.txt")" 151667,198,32313,11 cpu
-          python3 "$GITHUB_WORKSPACE/comparison-tools/compare.py" "$RUNNER_TEMP/results/candle" "$RUNNER_TEMP/results/reference.safetensors"
-      - name: Save native target and reference rows
-        if: always()
-        uses: actions/upload-artifact@v4
+          c++ -std=c++20 -O2 -I"$src/include" -I"$src/ggml/include" "$GITHUB_WORKSPACE/validation/gguf_reference.cpp" -L"$root/build/bin" -Wl,-rpath,"$root/build/bin" -lllama -lggml-base -o reference
+          ./reference "$RUNNER_TEMP/qwen.gguf" /tmp/oracle/rows.safetensors 151644,872,198,7985,264,2805,3364,911,264,8251,879,13719,264,1376,13,151645,198,151644,77091,198 151667,198,32313,11 cpu
+          ls /tmp/oracle
+      - uses: actions/upload-artifact@v4
         with:
-          name: native-score-rows
-          path: ${{ runner.temp }}/results
+          name: oracle
+          path: /tmp/oracle
           retention-days: 7
-      - name: Measure corrected RMS and native projections
-        run: |
-          export TRACE166=1
-          "$RUNNER_TEMP/probe/target/release/candle-speculation-acceptance" "$RUNNER_TEMP/qwen.gguf" "$RUNNER_TEMP/traced"
-          "$RUNNER_TEMP/ref/reference" "$RUNNER_TEMP/qwen.gguf" "$RUNNER_TEMP/traced/ref.safetensors" "$(cat "$RUNNER_TEMP/results/candle/prompt.txt")" 151667,198,32313,11 cpu
-          python3 - <<'PYTRACE'
-          import array,glob,math
-          print(glob.glob("/tmp/*-*.bin"))
-          for name in ["input","unit","scaled"]:
-              def read(impl):
-                  a=array.array("f")
-                  a.frombytes(open(f"/tmp/{impl}-{name}.bin","rb").read())
-                  return a
-              a,b=read("candle"),read("ref")
-              assert len(a)==len(b)
-              dif=[abs(x-y) for x,y in zip(a,b)]
-              print(name,len(a),"unequal",sum(d!=0 for d in dif),"max",max(dif),"relative L2",math.sqrt(sum(d*d for d in dif)/sum(y*y for y in b)))
-          PYTRACE
-          python3 investigation/measure166.py
-      - name: Compare repository-local x86 arithmetic against the five reference rows
-        run: |
-          export TRACE166=1 X86_DOT=1 X86_ROPE=1
-          python3 investigation/rope166.py
-          export ROPE_MODE="$(cat /tmp/mode166)"
-          for variant in x86-dot x86-dot-rope query-vecdot query-sgemm; do
-            if [ "$variant" = x86-dot ]; then unset X86_ROPE; else export X86_ROPE=1; fi
-            if [ "$variant" = query-vecdot ]; then export X86_FLOAT=1; fi
-            if [ "$variant" = query-sgemm ]; then export QK8=1; fi
-            "$RUNNER_TEMP/probe/target/release/candle-speculation-acceptance" "$RUNNER_TEMP/qwen.gguf" "$RUNNER_TEMP/$variant"
-            python3 investigation/measure166.py
-            python3 comparison-tools/compare.py "$RUNNER_TEMP/$variant" "$RUNNER_TEMP/results/reference.safetensors"
-          done
