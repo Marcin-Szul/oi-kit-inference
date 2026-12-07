@@ -1,0 +1,13 @@
+from pathlib import Path
+p=Path('oi-kit-inference-backend-candle/src/operators.rs')
+s=p.read_text().replace('let mean = if crate::float_cpu::applies(input) {','let mean = if crate::float_cpu::applies(input) || (input.device().is_cpu() && input.dtype()==DType::F32) {')
+p.write_text(s)
+p=Path('oi-kit-inference-backend-candle/src/quantized.rs')
+s=p.read_text().replace('let ordered_dot = match','let x86_test = std::env::var_os("X86_DOT").is_some() && self.rows.is_multiple_of(8) && matches!(self.ggml_type, GgmlType::Q4K | GgmlType::Q6K);\n        let ordered_dot = x86_test || match')
+p.write_text(s)
+p=Path('oi-kit-inference-gguf/src/packed_dot.rs')
+s=p.read_text().replace('    for (input, weight) in input.iter().zip(weight) {\n        let scale = half_at(weight, 0) * input.scale;\n        let min_scale', '    let mut min_sum = 0.0;\n    for (input, weight) in input.iter().zip(weight) {\n        let scale = half_at(weight, 0) * input.scale;\n        let min_scale')
+s=s.replace('        match (reduction, matrix_tile) {','        if cfg!(target_arch="x86_64") && !fifth_bit {\n            sum = (dots.iter().sum::<i32>() as f32).mul_add(scale,sum);\n            min_sum = (minima.iter().sum::<i32>() as f32).mul_add(min_scale,min_sum);\n            continue;\n        }\n        match (reduction, matrix_tile) {').replace('    sum\n}\n\nfn q6k_dot','    sum - min_sum\n}\n\nfn q6k_dot')
+i=s.index('fn q6k_dot(')
+s=s[:i]+s[i:].replace('    for (input, weight)', '    let mut lanes = [0f32;8];\n    for (input, weight)',1).replace('        let mut dot = 0;', '        let mut block_lanes = [0i32;8];\n        let mut dot = 0;',1).replace('                group_dot +=','                block_lanes[i / 4] += i32::from(local_scale as i8) * (i32::from(code) - 32) * i32::from(input.values[section * 128 + part * 32 + i]);\n                group_dot +=',1).replace('        if batched {','        if cfg!(target_arch="x86_64") {\n            for i in 0..8 { lanes[i] = (block_lanes[i] as f32).mul_add(scale,lanes[i]); }\n        } else if batched {',1).replace('    sum\n}', '    if cfg!(target_arch="x86_64") {\n        let v = lanes; ((v[4]+v[0])+(v[6]+v[2]))+((v[5]+v[1])+(v[7]+v[3]))\n    } else { sum }\n}',1)
+p.write_text(s)

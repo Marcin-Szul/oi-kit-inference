@@ -1,5 +1,5 @@
 name: CI
-run-name: Issue 166 native x86-64 baseline and first RMS trace
+run-name: Issue 166 native x86-64 RMS ablation and x86 K-dot comparison
 on: workflow_dispatch
 permissions:
   contents: read
@@ -39,6 +39,7 @@ jobs:
         id: build
         run: |
           python3 investigation/trace166.py
+          python3 investigation/candidate166.py
           probe="$RUNNER_TEMP/probe"
           mkdir -p "$probe/src/bin"
           ln -s "$GITHUB_WORKSPACE/comparison-tools/dot_probe.rs" "$probe/src/bin/dot_probe.rs"
@@ -105,3 +106,8 @@ jobs:
               dif=[abs(x-y) for x,y in zip(a,b)]
               print(name,len(a),"unequal",sum(d!=0 for d in dif),"max",max(dif),"relative L2",math.sqrt(sum(d*d for d in dif)/sum(y*y for y in b)))
           PYTRACE
+      - name: Evaluate x86 Q4_K and Q6_K reductions in addition to the RMS change
+        if: success() || failure()
+        run: |
+          X86_DOT=1 "$RUNNER_TEMP/probe/target/release/candle-speculation-acceptance" "$RUNNER_TEMP/qwen.gguf" "$RUNNER_TEMP/candidate"
+          python3 comparison-tools/compare.py "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/results/reference.safetensors"
