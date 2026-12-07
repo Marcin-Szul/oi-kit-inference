@@ -370,7 +370,7 @@ index c0e1e5da6..3824ec0c4 100644
      } else if matches!(dtype, DType::BF16 | DType::F16) {
          input.to_dtype(DType::F32)?.silu()?.to_dtype(dtype)
 diff --git a/oi-kit-inference-backend-candle/src/quantized.rs b/oi-kit-inference-backend-candle/src/quantized.rs
-index ded343e6a..be6279e40 100644
+index ded343e6a..9cc4f5c0b 100644
 --- a/oi-kit-inference-backend-candle/src/quantized.rs
 +++ b/oi-kit-inference-backend-candle/src/quantized.rs
 @@ -10,7 +10,9 @@ use candle_core::{
@@ -384,7 +384,15 @@ index ded343e6a..be6279e40 100644
  use oi_kit_inference_nn::{Error, LinearFormatSpec, Tensor};
  use rayon::prelude::*;
  
-@@ -516,7 +518,9 @@ impl PackedMatrix {
+@@ -510,13 +512,16 @@ impl PackedMatrix {
+             });
+         }
+ 
+-        // The ARM K-block reduction applies to the eight-output packed kernels.
++        // The repacked Q4_K kernels require complete groups of eight outputs.
++        // AVX2 handles compact Q6_K rows at any output width.
+         let arm = cfg!(target_arch = "aarch64");
+         let arm_k = arm && self.rows.is_multiple_of(8);
          let ordered_dot = match self.ggml_type {
              GgmlType::Q8_0 => true,
              GgmlType::Q5_0 => arm,
@@ -395,7 +403,7 @@ index ded343e6a..be6279e40 100644
              _ => false,
          };
          let scalar = crate::float_cpu::scalar_projections();
-@@ -576,10 +580,12 @@ impl PackedMatrix {
+@@ -576,10 +581,12 @@ impl PackedMatrix {
          let activations =
              PackedDotActivations::new(self.ggml_type, self.columns, &values[start..end])
                  .map_err(candle_core::Error::wrap)?
@@ -446,7 +454,7 @@ index af30425f3..b1e441a6f 100644
      } else {
          let softmax_dtype = if dtype == DType::F64 && arithmetic == AttentionArithmetic::InputScores
 diff --git a/oi-kit-inference-gguf/src/packed_dot.rs b/oi-kit-inference-gguf/src/packed_dot.rs
-index 7a2b4525d..d53c8ea57 100644
+index 7a2b4525d..61adfb0d2 100644
 --- a/oi-kit-inference-gguf/src/packed_dot.rs
 +++ b/oi-kit-inference-gguf/src/packed_dot.rs
 @@ -25,6 +25,15 @@ pub enum ArmKQuantReduction {
@@ -608,12 +616,14 @@ index 7a2b4525d..d53c8ea57 100644
              }
 -            dot += group_dot * i32::from(local_scale as i8);
          }
-         // Four-row batches fuse the scaled dot. Remaining rows use separate
-         // multiply and add steps.
+-        // Four-row batches fuse the scaled dot. Remaining rows use separate
+-        // multiply and add steps.
 -        if batched {
 -            sum = (dot as f32).mul_add(scale, sum);
 -        } else {
 -            sum += dot as f32 * scale;
++        // AVX2 fuses each lane separately. The single-lane ARM GEMV
++        // rounds the product before it adds it to the row sum.
 +        for (sum, dot) in sums.iter_mut().zip(dots) {
 +            if LANES == 8 || batched {
 +                *sum = (dot as f32).mul_add(scale, *sum);
@@ -630,7 +640,7 @@ index 7a2b4525d..d53c8ea57 100644
 +    }
  }
 diff --git a/oi-kit-inference-nn/src/arithmetic/ordered_f32.rs b/oi-kit-inference-nn/src/arithmetic/ordered_f32.rs
-index 97a3e2acc..1c7aec7ad 100644
+index 97a3e2acc..2ca3a913e 100644
 --- a/oi-kit-inference-nn/src/arithmetic/ordered_f32.rs
 +++ b/oi-kit-inference-nn/src/arithmetic/ordered_f32.rs
 @@ -373,7 +373,7 @@ pub const fn attention_value_lanes(query_rows: u64) -> usize {
@@ -642,7 +652,7 @@ index 97a3e2acc..1c7aec7ad 100644
  /// The caller selects whether the tail occupies its original lanes.
  pub fn dot<const N: usize>(a: &[f32], b: &[f32], pad: bool) -> f32 {
      let mut lanes = [0.; N];
-@@ -391,9 +391,9 @@ pub fn dot<const N: usize>(a: &[f32], b: &[f32], pad: bool) -> f32 {
+@@ -391,10 +391,10 @@ pub fn dot<const N: usize>(a: &[f32], b: &[f32], pad: bool) -> f32 {
      sum
  }
  
@@ -650,16 +660,9 @@ index 97a3e2acc..1c7aec7ad 100644
 +/// Merges four, sixteen or thirty-two FP32 lanes.
  pub fn reduce_dot_lanes(lanes: &mut [f32]) -> f32 {
 -    for step in [8, 4] {
+-        if lanes.len() > step {
 +    for step in [16, 8, 4] {
-         if lanes.len() > step {
++        if lanes.len() >= 2 * step {
              for lane in 0..step {
                  lanes[lane] += lanes[lane + step];
-@@ -610,7 +610,7 @@ fn attention_value_row<'a>(
-                 }
              }
-         }
--        for step in [8, 4] {
-+        for step in [16, 8, 4] {
-             if lane_count > step {
-                 let (low, high) = lanes.split_at_mut(step * width);
-                 for (sum, &value) in low.iter_mut().zip(high.iter()) {
