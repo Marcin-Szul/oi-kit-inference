@@ -2568,6 +2568,7 @@ dependencies = [
  "half",
  "oi-kit-inference-failure",
  "oi-kit-inference-gguf",
+ "rayon",
  "safetensors",
  "serde",
  "serde_json",
