@@ -1,5 +1,5 @@
 name: CI
-run-name: Issue 166 native resident, paged, and controlled acceptance
+run-name: Issue 166 unmodified main five-row baseline
 on: workflow_dispatch
 permissions:
   contents: read
@@ -22,8 +22,6 @@ jobs:
         with:
           path: investigation
           persist-credentials: false
-      - name: Apply the production patch
-        run: git apply investigation/fix166.patch
       - name: Identify native host and exact source
         run: |
           git rev-parse HEAD
@@ -58,7 +56,7 @@ jobs:
           serde_json = "1"
           candle-core = { version = "=0.11.1", default-features = false }
           MANIFEST
-          cargo build --release --manifest-path "$probe/Cargo.toml"
+          cargo build --release --bin candle-speculation-acceptance --manifest-path "$probe/Cargo.toml"
       - name: Capture the five native target-only rows
         run: |
           "$RUNNER_TEMP/probe/target/release/candle-speculation-acceptance" "$RUNNER_TEMP/qwen.gguf" "$RUNNER_TEMP/results/candle"
@@ -76,14 +74,6 @@ jobs:
           c++ -std=c++17 -O2 -I"$src/include" -I"$src/ggml/include" "$GITHUB_WORKSPACE/validation/gguf_reference.cpp" -L"$root/build/bin" -Wl,-rpath,"$root/build/bin" -lllama -lggml-base -o reference
           ./reference "$RUNNER_TEMP/qwen.gguf" "$RUNNER_TEMP/results/reference.safetensors" "$(cat "$RUNNER_TEMP/results/candle/prompt.txt")" 151667,198,32313,11 cpu
           python3 "$GITHUB_WORKSPACE/comparison-tools/compare.py" "$RUNNER_TEMP/results/candle" "$RUNNER_TEMP/results/reference.safetensors"
-          python3 "$GITHUB_WORKSPACE/investigation/accept166.py" "$GITHUB_WORKSPACE/comparison-tools" "$RUNNER_TEMP/results"
-      - name: Compare four-token paged state with the same-host reference
-        run: |
-          "$RUNNER_TEMP/probe/target/release/paged" "$RUNNER_TEMP/qwen.gguf" "$RUNNER_TEMP/paged/candle"
-          ln -s "$RUNNER_TEMP/results/reference.safetensors" "$RUNNER_TEMP/paged/reference.safetensors"
-          python3 investigation/accept166.py comparison-tools "$RUNNER_TEMP/paged"
-      - name: Check controlled self-drafting and batched verification
-        run: '"$RUNNER_TEMP/probe/target/release/selfdraft" --qwen-self "$RUNNER_TEMP/qwen.gguf"'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
