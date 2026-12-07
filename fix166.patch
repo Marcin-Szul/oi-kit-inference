@@ -1,0 +1,463 @@
+diff --git a/oi-kit-inference-backend-candle/src/float_cpu.rs b/oi-kit-inference-backend-candle/src/float_cpu.rs
+index 53099eb13..46f2bc166 100644
+--- a/oi-kit-inference-backend-candle/src/float_cpu.rs
++++ b/oi-kit-inference-backend-candle/src/float_cpu.rs
+@@ -21,19 +21,71 @@ pub(crate) fn scalar_projections() -> bool {
+ /// Match the ARM kernels compiled into the reference CPU target.
+ pub(crate) const ARM_I8MM: bool = cfg!(all(target_arch = "aarch64", target_feature = "i8mm"));
+ 
++pub(crate) fn avx2_fma() -> bool {
++    #[cfg(target_arch = "x86_64")]
++    {
++        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
++    }
++    #[cfg(not(target_arch = "x86_64"))]
++    {
++        false
++    }
++}
++
+ pub(crate) fn applies(input: &Tensor) -> bool {
+     cfg!(target_arch = "aarch64") && input.dtype() == DType::F32 && input.device().is_cpu()
+ }
+ 
++/// CPU placements with explicit GGML F32 normalization, rotary and attention arithmetic.
++pub(crate) fn ordered_f32(input: &Tensor) -> bool {
++    (cfg!(target_arch = "aarch64") || avx2_fma())
++        && input.dtype() == DType::F32
++        && input.device().is_cpu()
++}
++
+ use oi_kit_inference_nn::arithmetic::ordered_f32::{
+     attention_value_lanes, dot, sum4, unpacked_dot,
+ };
+ 
+ pub(crate) fn silu(input: &Tensor) -> Result<Tensor> {
++    if avx2_fma() {
++        return map_rows(input, |row| {
++            let (groups, tail) = row.as_chunks_mut::<8>();
++            for x in groups.iter_mut().flatten() {
++                *x /= 1.0 + oi_kit_inference_nn::arithmetic::ordered_f32::exp(-*x);
++            }
++            for x in tail {
++                *x /= 1.0 + (-*x).exp();
++            }
++        });
++    }
+     map_rows(input, oi_kit_inference_nn::arithmetic::ordered_f32::silu)
+ }
+ 
++pub(crate) fn sum_avx8([a, b, c, d, e, f, g, h]: [f32; 8]) -> f32 {
++    ((a + e) + (c + g)) + ((b + f) + (d + h))
++}
++
+ pub(crate) fn softmax(input: &Tensor) -> Result<Tensor> {
++    if avx2_fma() {
++        return map_rows(input, |row| {
++            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
++            let mut mass = 0.0f64;
++            // Cache padding supplies masked positions in the final AVX vector.
++            for chunk in row.chunks_mut(8) {
++                let mut lanes = [0.0; 8];
++                for (lane, x) in lanes.iter_mut().zip(chunk) {
++                    *x = oi_kit_inference_nn::arithmetic::ordered_f32::exp(*x - max);
++                    *lane = *x;
++                }
++                mass += f64::from(sum_avx8(lanes));
++            }
++            let inverse = mass.recip() as f32;
++            for x in row {
++                *x *= inverse;
++            }
++        });
++    }
+     map_rows(input, oi_kit_inference_nn::arithmetic::ordered_f32::softmax)
+ }
+ 
+@@ -110,9 +162,15 @@ pub(crate) fn rotary(
+     offset: i32,
+ ) -> Result<Tensor> {
+     let (_, _, sequence, width) = input.dims4()?;
+-    let tables = oi_kit_inference_nn::arithmetic::recurrent_rotary_tables(
+-        sequence, width, base, scale, offset,
+-    );
++    let tables: Vec<_> = oi_kit_inference_nn::arithmetic::recurrent_rotary_pairs_with(
++        sequence,
++        width,
++        base,
++        scale,
++        offset,
++        avx2_fma().then_some(|angle: f32| (angle.sin(), angle.cos())),
++    )
++    .collect();
+     let mut data = input.flatten_all()?.to_vec1::<f32>()?;
+     data.par_chunks_mut(width)
+         .enumerate()
+@@ -257,7 +315,7 @@ fn strided_attention_dot<const N: usize, const PAD: bool>(
+     strides: [usize; 2],
+     width: usize,
+ ) -> f32 {
+-    if !PAD && strides == [1, 1] {
++    if N != 8 && !PAD && strides == [1, 1] {
+         return dot::<N>(&weights[..width], &values[..width], false);
+     }
+     let aligned = if PAD { width } else { width / N * N };
+@@ -266,13 +324,21 @@ fn strided_attention_dot<const N: usize, const PAD: bool>(
+         let lane = &mut lanes[position % N];
+         *lane = weights[position * strides[0]].mul_add(values[position * strides[1]], *lane);
+     }
+-    let mut sum = oi_kit_inference_nn::arithmetic::ordered_f32::reduce_dot_lanes(&mut lanes);
++    let mut sum = if N == 8 {
++        sum_avx8(lanes.as_slice().try_into().expect("eight AVX lanes"))
++    } else {
++        oi_kit_inference_nn::arithmetic::ordered_f32::reduce_dot_lanes(&mut lanes)
++    };
+     for position in aligned..width {
+         sum = weights[position * strides[0]].mul_add(values[position * strides[1]], sum);
+     }
+     sum
+ }
+ 
++pub(crate) fn avx_batched_values(rows: usize, columns: usize, scalar: bool) -> bool {
++    !scalar && rows >= 2 && columns.is_multiple_of(4)
++}
++
+ pub(crate) fn attention_product(lhs: &Tensor, rhs: &Tensor, rhs_rows: bool) -> Result<Tensor> {
+     let (batch, heads, rows, width) = lhs.dims4()?;
+     let rhs = if rhs_rows { rhs.clone() } else { rhs.t()? };
+@@ -305,6 +371,19 @@ pub(crate) fn attention_product(lhs: &Tensor, rhs: &Tensor, rhs_rows: bool) -> R
+         (false, true) => strided_attention_dot::<4, true>,
+         (false, false) => strided_attention_dot::<16, true>,
+     };
++    // The AVX2 vector dot has four accumulators of eight lanes. The batched
++    // value matrix product has a single eight-lane accumulator.
++    let dot = if avx2_fma() {
++        if rhs_rows {
++            strided_attention_dot::<32, false>
++        } else if avx_batched_values(rows, columns, scalar_projections()) {
++            strided_attention_dot::<8, true>
++        } else {
++            strided_attention_dot::<32, true>
++        }
++    } else {
++        dot
++    };
+     let left_strides = left_layout.stride();
+     let right_strides = right_layout.stride();
+     if width == 0 {
+diff --git a/oi-kit-inference-backend-candle/src/operators.rs b/oi-kit-inference-backend-candle/src/operators.rs
+index c0e1e5da6..3824ec0c4 100644
+--- a/oi-kit-inference-backend-candle/src/operators.rs
++++ b/oi-kit-inference-backend-candle/src/operators.rs
+@@ -628,7 +628,7 @@ fn rms_inverse(
+         return crate::metal_bf16::rms_inverse(grouped, epsilon, false);
+     }
+     let squared = grouped.sqr()?;
+-    let mean = if crate::float_cpu::applies(input) {
++    let mean = if crate::float_cpu::ordered_f32(input) {
+         // Round each FP32 square, then accumulate the mean in FP64.
+         squared
+             .to_dtype(DType::F64)?
+@@ -724,7 +724,7 @@ pub(crate) fn silu(input: &NativeTensor) -> candle_core::Result<NativeTensor> {
+     if crate::metal_f32::applies(input) {
+         return crate::metal_f32::silu(input);
+     }
+-    if crate::float_cpu::applies(input) {
++    if crate::float_cpu::ordered_f32(input) {
+         crate::float_cpu::silu(input)
+     } else if matches!(dtype, DType::BF16 | DType::F16) {
+         input.to_dtype(DType::F32)?.silu()?.to_dtype(dtype)
+diff --git a/oi-kit-inference-backend-candle/src/quantized.rs b/oi-kit-inference-backend-candle/src/quantized.rs
+index ded343e6a..be6279e40 100644
+--- a/oi-kit-inference-backend-candle/src/quantized.rs
++++ b/oi-kit-inference-backend-candle/src/quantized.rs
+@@ -10,7 +10,9 @@ use candle_core::{
+     CpuStorage, DType, Device, Storage, Tensor as NativeTensor,
+ };
+ use oi_kit_inference_checkpoint::{Endian, GgmlType, LinearFormat};
+-use oi_kit_inference_gguf::packed_dot::{ArmKQuantReduction, PackedDotActivations};
++use oi_kit_inference_gguf::packed_dot::{
++    ArmKQuantReduction, KQuantReduction, PackedDotActivations,
++};
+ use oi_kit_inference_nn::{Error, LinearFormatSpec, Tensor};
+ use rayon::prelude::*;
+ 
+@@ -516,7 +518,9 @@ impl PackedMatrix {
+         let ordered_dot = match self.ggml_type {
+             GgmlType::Q8_0 => true,
+             GgmlType::Q5_0 => arm,
+-            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => arm_k,
++            GgmlType::Q4K => arm_k || (crate::float_cpu::avx2_fma() && self.rows.is_multiple_of(8)),
++            GgmlType::Q5K => arm_k,
++            GgmlType::Q6K => arm_k || crate::float_cpu::avx2_fma(),
+             _ => false,
+         };
+         let scalar = crate::float_cpu::scalar_projections();
+@@ -576,10 +580,12 @@ impl PackedMatrix {
+         let activations =
+             PackedDotActivations::new(self.ggml_type, self.columns, &values[start..end])
+                 .map_err(candle_core::Error::wrap)?
+-                .with_arm_k_quant_reduction(if crate::float_cpu::ARM_I8MM {
+-                    ArmKQuantReduction::I8mm8x8
++                .with_k_quant_reduction(if crate::float_cpu::avx2_fma() {
++                    KQuantReduction::Avx2
++                } else if crate::float_cpu::ARM_I8MM {
++                    KQuantReduction::Arm(ArmKQuantReduction::I8mm8x8)
+                 } else {
+-                    ArmKQuantReduction::DotProd8x4
++                    KQuantReduction::Arm(ArmKQuantReduction::DotProd8x4)
+                 })
+                 .with_q8_block_pairs(
+                     self.q8_reduction == Some(oi_kit_inference_nn::Q8BlockReduction::Pairs),
+diff --git a/oi-kit-inference-backend-candle/src/tensor.rs b/oi-kit-inference-backend-candle/src/tensor.rs
+index af30425f3..b1e441a6f 100644
+--- a/oi-kit-inference-backend-candle/src/tensor.rs
++++ b/oi-kit-inference-backend-candle/src/tensor.rs
+@@ -1434,7 +1434,7 @@ pub(crate) fn apply_rotary(
+         let rotated = if arithmetic.is_recurrent()
+             || (arithmetic == RotaryArithmetic::Native
+                 && inverse_frequencies.is_none()
+-                && (crate::float_cpu::applies(&rotary)
++                && (crate::float_cpu::ordered_f32(&rotary)
+                     || (rotary.dtype() == DType::F32 && rotary.device().is_metal())))
+         {
+             let wide = rotary.to_dtype(DType::F32)?;
+@@ -1723,9 +1723,9 @@ fn attend_expanded(
+     };
+     let ordered_bf16 = crate::matmul::ordered_bf16_attention(queries, arithmetic);
+     let input_scores = ordered_bf16 || arithmetic == AttentionArithmetic::InputScores;
+-    let arm_f32 = crate::float_cpu::applies(queries);
++    let ordered_f32 = crate::float_cpu::ordered_f32(queries);
+     let product: fn(&NativeTensor, &NativeTensor, bool) -> candle_core::Result<NativeTensor> =
+-        if arm_f32 {
++        if ordered_f32 {
+             crate::float_cpu::attention_product
+         } else {
+             crate::matmul::attention_product
+@@ -1791,7 +1791,7 @@ fn attend_expanded(
+     }
+     let probabilities = if ordered_bf16 {
+         crate::operators::bf16_softmax(&scores)?
+-    } else if arm_f32 {
++    } else if ordered_f32 {
+         crate::float_cpu::softmax(&scores)?
+     } else {
+         let softmax_dtype = if dtype == DType::F64 && arithmetic == AttentionArithmetic::InputScores
+diff --git a/oi-kit-inference-gguf/src/packed_dot.rs b/oi-kit-inference-gguf/src/packed_dot.rs
+index 7a2b4525d..d53c8ea57 100644
+--- a/oi-kit-inference-gguf/src/packed_dot.rs
++++ b/oi-kit-inference-gguf/src/packed_dot.rs
+@@ -25,6 +25,15 @@ pub enum ArmKQuantReduction {
+     I8mm8x8,
+ }
+ 
++/// Reduction order of native GGML K-quant projection kernels.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum KQuantReduction {
++    /// Eight-output ARM packed projections.
++    Arm(ArmKQuantReduction),
++    /// Repacked AVX2 Q4_K and compact eight-lane Q6_K projections.
++    Avx2,
++}
++
+ /// Quantized activation rows for the GGML integer-dot arithmetic profile.
+ /// The caller owns weight storage, output layout, and projection scheduling.
+ pub struct PackedDotActivations {
+@@ -34,7 +43,7 @@ pub struct PackedDotActivations {
+     bytes_per_row: usize,
+     encoding: GgmlType,
+     q8_block_pairs: bool,
+-    k_reduction: ArmKQuantReduction,
++    k_reduction: KQuantReduction,
+ }
+ 
+ enum ActivationRows {
+@@ -89,7 +98,7 @@ impl PackedDotActivations {
+             bytes_per_row,
+             encoding,
+             q8_block_pairs: false,
+-            k_reduction: ArmKQuantReduction::DotProd8x4,
++            k_reduction: KQuantReduction::Arm(ArmKQuantReduction::DotProd8x4),
+         })
+     }
+ 
+@@ -100,7 +109,12 @@ impl PackedDotActivations {
+     }
+ 
+     /// Selects the reduction for packed Q4_K and Q5_K weight matrices.
+-    pub fn with_arm_k_quant_reduction(mut self, reduction: ArmKQuantReduction) -> Self {
++    pub fn with_arm_k_quant_reduction(self, reduction: ArmKQuantReduction) -> Self {
++        self.with_k_quant_reduction(KQuantReduction::Arm(reduction))
++    }
++
++    /// Selects the native K-quant reduction order for the projected rows.
++    pub fn with_k_quant_reduction(mut self, reduction: KQuantReduction) -> Self {
+         self.k_reduction = reduction;
+         self
+     }
+@@ -145,7 +159,10 @@ impl PackedDotActivations {
+                     GgmlType::Q5K => {
+                         q_min_k_dot::<Q5K_BYTES>(rows, weights, self.k_reduction, matrix_tile)
+                     }
+-                    GgmlType::Q6K => q6k_dot(rows, weights, matrix_tile),
++                    GgmlType::Q6K if self.k_reduction == KQuantReduction::Avx2 => {
++                        q6k_dot::<8>(rows, weights, matrix_tile)
++                    }
++                    GgmlType::Q6K => q6k_dot::<1>(rows, weights, matrix_tile),
+                     _ => unreachable!("checked 256-value activation encoding"),
+                 })
+             }
+@@ -282,13 +299,14 @@ fn half_at(data: &[u8], i: usize) -> f32 {
+ fn q_min_k_dot<const BYTES: usize>(
+     input: &[KActivationBlock],
+     weight: &[u8],
+-    reduction: ArmKQuantReduction,
++    reduction: KQuantReduction,
+     matrix_tile: bool,
+ ) -> f32 {
+     let (weight, _) = weight.as_chunks::<BYTES>();
+     let fifth_bit = BYTES == Q5K_BYTES;
+     let quants_start = if fifth_bit { 48 } else { 16 };
+     let mut sum = 0.0;
++    let mut minimum = 0.0;
+     for (input, weight) in input.iter().zip(weight) {
+         let scale = half_at(weight, 0) * input.scale;
+         let min_scale = half_at(weight, 2) * input.scale;
+@@ -324,20 +342,36 @@ fn q_min_k_dot<const BYTES: usize>(
+                 minima[group] = i32::from(m) * input.sums[group];
+             }
+         }
+-        // Both kernels use the same integer products. Their FP32 rounding
+-        // boundaries differ between tiles and between GEMM and GEMV.
++        // Each kernel places FP32 rounding boundaries around different integer partials.
+         match (reduction, matrix_tile) {
+-            (ArmKQuantReduction::DotProd8x4, _) => {
++            (KQuantReduction::Avx2, true) => {
++                // GEMM accumulates each pair of 32-value subblocks separately.
++                for (d, m) in dots
++                    .as_chunks::<2>()
++                    .0
++                    .iter()
++                    .zip(minima.as_chunks::<2>().0)
++                {
++                    sum = ((d[0] + d[1]) as f32).mul_add(scale, sum);
++                    minimum = ((m[0] + m[1]) as f32).mul_add(min_scale, minimum);
++                }
++            }
++            (KQuantReduction::Avx2, false) => {
++                // GEMV makes one integer dot and one minimum per superblock.
++                sum = (dots.iter().sum::<i32>() as f32).mul_add(scale, sum);
++                minimum = (minima.iter().sum::<i32>() as f32).mul_add(min_scale, minimum);
++            }
++            (KQuantReduction::Arm(ArmKQuantReduction::DotProd8x4), _) => {
+                 for [lo, hi] in dots.as_chunks::<2>().0 {
+                     sum = ((lo + hi) as f32).mul_add(scale, sum);
+                 }
+                 sum = (-(minima.iter().sum::<i32>() as f32)).mul_add(min_scale, sum);
+             }
+-            (ArmKQuantReduction::I8mm8x8, true) => {
++            (KQuantReduction::Arm(ArmKQuantReduction::I8mm8x8), true) => {
+                 sum = (-(minima.iter().sum::<i32>() as f32)).mul_add(min_scale, sum);
+                 sum = (dots.iter().sum::<i32>() as f32).mul_add(scale, sum);
+             }
+-            (ArmKQuantReduction::I8mm8x8, false) => {
++            (KQuantReduction::Arm(ArmKQuantReduction::I8mm8x8), false) => {
+                 for (pair, [lo, hi]) in dots.as_chunks::<2>().0.iter().enumerate() {
+                     sum = (*lo as f32).mul_add(scale, sum);
+                     sum = (*hi as f32).mul_add(scale, sum);
+@@ -352,36 +386,44 @@ fn q_min_k_dot<const BYTES: usize>(
+             }
+         }
+     }
+-    sum
++    sum - minimum
+ }
+ 
+-fn q6k_dot(input: &[KActivationBlock], weight: &[u8], batched: bool) -> f32 {
++fn q6k_dot<const LANES: usize>(input: &[KActivationBlock], weight: &[u8], batched: bool) -> f32 {
+     let (weight, _) = weight.as_chunks::<Q6K_BYTES>();
+-    let mut sum = 0.0;
++    let mut sums = [0.0; LANES];
+     for (input, weight) in input.iter().zip(weight) {
+         let scale = half_at(weight, 208) * input.scale;
+-        let mut dot = 0;
++        let mut dots = [0; LANES];
+         for (group, &local_scale) in weight[192..208].iter().enumerate() {
+             let section = group / 8;
+             let part = group % 8 / 2;
+             let half = group % 2;
+-            let mut group_dot = 0;
+-            for i in half * 16..(half + 1) * 16 {
+-                let low = weight[section * 64 + (part % 2) * 32 + i];
+-                let high = weight[128 + section * 32 + i];
+-                let code = ((low >> (4 * (part / 2))) & 15) | (((high >> (part * 2)) & 3) << 4);
+-                group_dot +=
+-                    (i32::from(code) - 32) * i32::from(input.values[section * 128 + part * 32 + i]);
++            for lane in half * 4..(half + 1) * 4 {
++                let mut group_dot = 0;
++                for i in lane * 4..(lane + 1) * 4 {
++                    let low = weight[section * 64 + (part % 2) * 32 + i];
++                    let high = weight[128 + section * 32 + i];
++                    let code = ((low >> (4 * (part / 2))) & 15) | (((high >> (part * 2)) & 3) << 4);
++                    group_dot += (i32::from(code) - 32)
++                        * i32::from(input.values[section * 128 + part * 32 + i]);
++                }
++                dots[lane % LANES] += group_dot * i32::from(local_scale as i8);
+             }
+-            dot += group_dot * i32::from(local_scale as i8);
+         }
+         // Four-row batches fuse the scaled dot. Remaining rows use separate
+         // multiply and add steps.
+-        if batched {
+-            sum = (dot as f32).mul_add(scale, sum);
+-        } else {
+-            sum += dot as f32 * scale;
++        for (sum, dot) in sums.iter_mut().zip(dots) {
++            if LANES == 8 || batched {
++                *sum = (dot as f32).mul_add(scale, *sum);
++            } else {
++                *sum += dot as f32 * scale;
++            }
+         }
+     }
+-    sum
++    match sums.as_slice() {
++        [a, b, c, d, e, f, g, h] => ((a + e) + (c + g)) + ((b + f) + (d + h)),
++        [sum] => *sum,
++        _ => unreachable!("Q6_K has one or eight reduction lanes"),
++    }
+ }
+diff --git a/oi-kit-inference-nn/src/arithmetic/ordered_f32.rs b/oi-kit-inference-nn/src/arithmetic/ordered_f32.rs
+index 97a3e2acc..1c7aec7ad 100644
+--- a/oi-kit-inference-nn/src/arithmetic/ordered_f32.rs
++++ b/oi-kit-inference-nn/src/arithmetic/ordered_f32.rs
+@@ -373,7 +373,7 @@ pub const fn attention_value_lanes(query_rows: u64) -> usize {
+     }
+ }
+ 
+-/// Fused dot with four or sixteen lanes and a fixed pairwise merge.
++/// Fused dot with a fixed lane count and a fixed pairwise merge.
+ /// The caller selects whether the tail occupies its original lanes.
+ pub fn dot<const N: usize>(a: &[f32], b: &[f32], pad: bool) -> f32 {
+     let mut lanes = [0.; N];
+@@ -391,9 +391,9 @@ pub fn dot<const N: usize>(a: &[f32], b: &[f32], pad: bool) -> f32 {
+     sum
+ }
+ 
+-/// Merges four or sixteen FP32 lanes.
++/// Merges four, sixteen or thirty-two FP32 lanes.
+ pub fn reduce_dot_lanes(lanes: &mut [f32]) -> f32 {
+-    for step in [8, 4] {
++    for step in [16, 8, 4] {
+         if lanes.len() > step {
+             for lane in 0..step {
+                 lanes[lane] += lanes[lane + step];
+@@ -610,7 +610,7 @@ fn attention_value_row<'a>(
+                 }
+             }
+         }
+-        for step in [8, 4] {
++        for step in [16, 8, 4] {
+             if lane_count > step {
+                 let (low, high) = lanes.split_at_mut(step * width);
+                 for (sum, &value) in low.iter_mut().zip(high.iter()) {
