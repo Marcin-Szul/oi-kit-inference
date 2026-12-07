@@ -9,6 +9,10 @@ def f(name,n):
 sin,cos,powf,fma=[f(n,k) for n,k in [('sinf',1),('cosf',1),('powf',2),('fmaf',3)]]
 def f32(x):return ctypes.c_float(x).value
 def read(op):return array.array('f',Path('/tmp/ref-Qcur-0-'+op+'.bin').read_bytes())
+if not Path('/tmp/ref-Qcur-0-in.bin').exists():
+    print('Raw Q input unavailable for fitting rotary product order')
+    Path('/tmp/mode166').write_text('xy')
+    raise SystemExit(0)
 a=read('in'); b=read('out')
 w=128
 heads=len(a)//(w*20)
