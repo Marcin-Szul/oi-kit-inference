@@ -110,7 +110,9 @@ jobs:
           export TRACE166=1 X86_DOT=1 X86_ROPE=1
           python3 investigation/rope166.py
           export ROPE_MODE="$(cat /tmp/mode166)"
-          for variant in query-vecdot query-sgemm; do
+          for variant in x86-dot x86-dot-rope query-vecdot query-sgemm; do
+            if [ "$variant" = x86-dot ]; then unset X86_ROPE; else export X86_ROPE=1; fi
+            if [ "$variant" = query-vecdot ]; then export X86_FLOAT=1; fi
             if [ "$variant" = query-sgemm ]; then export QK8=1; fi
             "$RUNNER_TEMP/probe/target/release/candle-speculation-acceptance" "$RUNNER_TEMP/qwen.gguf" "$RUNNER_TEMP/$variant"
             python3 investigation/measure166.py

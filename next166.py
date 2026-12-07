@@ -33,7 +33,7 @@ p.write_text(s.replace(needle,'''        if std::env::var_os("TRACE166").is_some
             static COUNT: AtomicUsize = AtomicUsize::new(0);
             let idx = COUNT.fetch_add(1,Ordering::Relaxed);
             if idx<2 {
-                for (suffix,t) in [("in",&input.value),("out",&rotated)] {
+                for (suffix,t) in [("in",&*input.value),("out",&rotated)] {
                     let v=t.flatten_all()?.to_vec1::<f32>()?;
                     let logical: Vec<u8> = (0..v.len()).flat_map(|i| {
                         let j = ((i / width % rows) * sequence + i / (rows*width))*width + i%width;
