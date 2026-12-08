@@ -480,6 +480,7 @@ impl GgufWeightStore {
 #[derive(Debug, Clone)]
 pub struct GgufLease {
     store: Arc<StoreInner>,
+    admitted: Arc<AdmittedFile>,
     entry: CatalogEntry,
     selection: TensorSelection,
     output_shape: Vec<usize>,
@@ -517,6 +518,37 @@ impl GgufLease {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Re-validates the admitted backing shard identity against the current filesystem entry.
+    pub fn validate_admitted(&self) -> Result<(), StoreError> {
+        self.open_validated_backing_file().map(|_| ())
+    }
+
+    /// Opens the backing shard after verifying it still matches the admitted file identity.
+    pub fn open_validated_backing_file(&self) -> Result<std::fs::File, StoreError> {
+        let path = self
+            .entry
+            .metadata
+            .backing_shard
+            .as_deref()
+            .ok_or_else(|| {
+                gguf_error(&self.entry.metadata.name, "missing prepared backing shard")
+            })?;
+        self.admitted.open_validated(path)
+    }
+
+    /// Verifies an already-open backing shard file handle still matches the admitted file identity.
+    pub fn validate_backing_file(&self, file: &std::fs::File) -> Result<(), StoreError> {
+        let path = self
+            .entry
+            .metadata
+            .backing_shard
+            .as_deref()
+            .ok_or_else(|| {
+                gguf_error(&self.entry.metadata.name, "missing prepared backing shard")
+            })?;
+        self.admitted.validate_file(path, file)
+    }
+
     /// Reads and converts the selected physical payload into portable buffers.
     pub fn materialize_portable(&self) -> Result<ConvertedCheckpointTensor, StoreError> {
         let converted = self
@@ -530,6 +562,7 @@ impl GgufLease {
                 self.identity.selection.as_ref(),
                 self.store.max_cached_readers,
                 &self.entry.metadata.name,
+                &self.admitted,
             )?;
         self.store
             .statistics
@@ -568,6 +601,10 @@ impl EncodedTensorLease for GgufLease {
 
     fn encoded_bytes(&self) -> Option<&[u8]> {
         None
+    }
+
+    fn validate_admitted(&self) -> Result<(), StoreError> {
+        GgufLease::validate_admitted(self)
     }
 }
 
@@ -618,10 +655,22 @@ impl WeightStore for GgufWeightStore {
             }
             Err(error) => return Err(error),
         };
+        let path = entry
+            .metadata
+            .backing_shard
+            .as_ref()
+            .ok_or_else(|| gguf_error(&request.key, "missing prepared backing shard"))?;
+        let admitted = Arc::clone(
+            self.inner
+                .files
+                .get(path)
+                .ok_or_else(|| gguf_error(&request.key, "missing admitted file"))?,
+        );
         let physically_bounded =
             matches!(request.selection, TensorSelection::Full) || read.physical_selection.is_some();
         Ok(GgufLease {
             store: Arc::clone(&self.inner),
+            admitted,
             identity: GgufLeaseIdentity {
                 checkpoint: entry.checkpoint,
                 physical_name: entry.physical_name.clone(),
@@ -938,6 +987,7 @@ impl ReaderCache {
         selection: Option<&GgufPhysicalSelection>,
         maximum: usize,
         logical_key: &str,
+        admitted: &AdmittedFile,
     ) -> Result<ConvertedCheckpointTensor, StoreError> {
         let target_path = self
             .materializers
@@ -946,6 +996,15 @@ impl ReaderCache {
             .shard_path_for_tensor(physical_name)
             .map_err(|error| gguf_error(logical_key, error))?
             .to_path_buf();
+        let validated_file = match admitted.open_validated(&target_path) {
+            Ok(file) => file,
+            Err(error) => {
+                if self.materializers[checkpoint].close_reader().is_some() {
+                    self.evictions = self.evictions.saturating_add(1);
+                }
+                return Err(error);
+            }
+        };
         let reader_hit = self.materializers[checkpoint]
             .open_shard_path()
             .is_some_and(|path| path == target_path);
@@ -978,7 +1037,7 @@ impl ReaderCache {
         }
         self.last_used[checkpoint] = self.tick;
         let materializer = &mut self.materializers[checkpoint];
-        let converted = match selection {
+        let read_result = match selection {
             Some(GgufPhysicalSelection::Axis(selection)) => {
                 materializer.converted_tensor_selected(physical_name, selection)
             }
@@ -986,8 +1045,31 @@ impl ReaderCache {
                 materializer.converted_dense_tensor_span(physical_name, selection)
             }
             None => materializer.converted_tensor(physical_name),
+        };
+        let converted = match read_result {
+            Ok(converted) => converted,
+            Err(error) => {
+                if let Err(admission_err) = admitted
+                    .validate_file(&target_path, &validated_file)
+                    .and_then(|()| admitted.open_validated(&target_path).map(|_| ()))
+                {
+                    if self.materializers[checkpoint].close_reader().is_some() {
+                        self.evictions = self.evictions.saturating_add(1);
+                    }
+                    return Err(admission_err);
+                }
+                return Err(gguf_error(logical_key, error));
+            }
+        };
+        if let Err(error) = admitted
+            .validate_file(&target_path, &validated_file)
+            .and_then(|()| admitted.open_validated(&target_path).map(|_| ()))
+        {
+            if self.materializers[checkpoint].close_reader().is_some() {
+                self.evictions = self.evictions.saturating_add(1);
+            }
+            return Err(error);
         }
-        .map_err(|error| gguf_error(logical_key, error))?;
         self.touched.insert(target_path);
         Ok(converted)
     }
@@ -1895,5 +1977,158 @@ mod tests {
                 2 * row_bytes as u64
             );
         }
+    }
+
+    #[test]
+    fn gguf_lease_materialize_and_validation_preserve_file_admission() {
+        use crate::store::{CheckpointLease, CheckpointSource, EncodedTensorLease};
+
+        let (width, row_bytes) = GgmlType::Q8_0.block_and_bytes().unwrap();
+        let row_bytes = row_bytes as usize;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lease_rows.gguf");
+        let raw = (0..4 * row_bytes)
+            .map(|value| value as u8)
+            .collect::<Vec<_>>();
+        write_tensor(&path, "table.weight", &[width, 4], GgmlType::Q8_0, &raw);
+
+        let checkpoint = Checkpoint::open(&path)
+            .unwrap()
+            .into_tensor_representation(
+                ["table.weight".into()],
+                oi_kit_inference_gguf::QuantizedTensorRepresentation::Encoded,
+            )
+            .unwrap();
+        let plan = test_plan(&checkpoint);
+        let mapping = checkpoint.translated_outputs(str::to_owned).unwrap();
+        let store = GgufWeightStore::builder()
+            .add_checkpoint(checkpoint, &plan, &mapping)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let lease = store
+            .acquire(TensorReadRequest {
+                key: "table.weight".into(),
+                selection: TensorSelection::Range {
+                    axis: 0,
+                    start: 1,
+                    end: 2,
+                },
+                policy: ReadPolicy::RequireBounded,
+            })
+            .unwrap();
+
+        // Valid admitted file: materialize populates ReaderCache and validation helpers succeed.
+        let _first = lease.materialize_portable().unwrap();
+        assert_eq!(store.diagnostics().unwrap().currently_cached_shards, 1);
+        assert_eq!(store.diagnostics().unwrap().physical_reads, 1);
+
+        let backing_file = lease.open_validated_backing_file().unwrap();
+        lease.validate_backing_file(&backing_file).unwrap();
+        drop(backing_file);
+        lease.validate_admitted().unwrap();
+
+        let erased = store
+            .acquire_lease(TensorReadRequest {
+                key: "table.weight".into(),
+                selection: TensorSelection::Range {
+                    axis: 0,
+                    start: 1,
+                    end: 2,
+                },
+                policy: ReadPolicy::RequireBounded,
+            })
+            .unwrap();
+        assert!(matches!(erased, CheckpointLease::Gguf(_)));
+        erased.validate_admitted().unwrap();
+
+        // Atomic rename replacement while cached reader is hot: fails with AdmittedFileChanged
+        // and evicts the cached reader without incrementing physical_reads.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let staged = directory.path().join("staged.gguf");
+        let mutated = raw.iter().map(|b| b.wrapping_add(100)).collect::<Vec<_>>();
+        write_tensor(
+            &staged,
+            "table.weight",
+            &[width, 4],
+            GgmlType::Q8_0,
+            &mutated,
+        );
+        std::fs::rename(&staged, &path).unwrap();
+
+        let replaced_file = std::fs::File::open(&path).unwrap();
+        assert!(matches!(
+            lease.materialize_portable(),
+            Err(StoreError::AdmittedFileChanged { .. })
+        ));
+        assert_eq!(store.diagnostics().unwrap().currently_cached_shards, 0);
+        assert_eq!(store.diagnostics().unwrap().physical_reads, 1);
+        assert!(matches!(
+            lease.validate_admitted(),
+            Err(StoreError::AdmittedFileChanged { .. })
+        ));
+        assert!(matches!(
+            lease.open_validated_backing_file(),
+            Err(StoreError::AdmittedFileChanged { .. })
+        ));
+        assert!(matches!(
+            lease.validate_backing_file(&replaced_file),
+            Err(StoreError::AdmittedFileChanged { .. })
+        ));
+        drop(replaced_file);
+        assert!(matches!(
+            erased.validate_admitted(),
+            Err(StoreError::AdmittedFileChanged { .. })
+        ));
+
+        // Re-admit, rewrite in-place with same size, and verify AdmittedFileChanged.
+        let checkpoint2 = Checkpoint::open(&path)
+            .unwrap()
+            .into_tensor_representation(
+                ["table.weight".into()],
+                oi_kit_inference_gguf::QuantizedTensorRepresentation::Encoded,
+            )
+            .unwrap();
+        let plan2 = test_plan(&checkpoint2);
+        let mapping2 = checkpoint2.translated_outputs(str::to_owned).unwrap();
+        let store2 = GgufWeightStore::builder()
+            .add_checkpoint(checkpoint2, &plan2, &mapping2)
+            .unwrap()
+            .build()
+            .unwrap();
+        let lease2 = store2
+            .acquire(TensorReadRequest {
+                key: "table.weight".into(),
+                selection: TensorSelection::Range {
+                    axis: 0,
+                    start: 1,
+                    end: 2,
+                },
+                policy: ReadPolicy::RequireBounded,
+            })
+            .unwrap();
+        let open_before_write = lease2.open_validated_backing_file().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let mut in_place = std::fs::read(&path).unwrap();
+        *in_place.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, in_place).unwrap();
+        assert!(matches!(
+            lease2.materialize_portable(),
+            Err(StoreError::AdmittedFileChanged { .. })
+        ));
+        assert!(matches!(
+            lease2.validate_backing_file(&open_before_write),
+            Err(StoreError::AdmittedFileChanged { .. })
+        ));
+        drop(open_before_write);
+
+        // Truncate and verify AdmittedFileChanged (not raw I/O EOF error).
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 3 * row_bytes]).unwrap();
+        assert!(matches!(
+            lease2.materialize_portable(),
+            Err(StoreError::AdmittedFileChanged { .. })
+        ));
     }
 }

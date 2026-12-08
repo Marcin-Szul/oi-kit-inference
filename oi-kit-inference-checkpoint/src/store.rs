@@ -150,6 +150,10 @@ pub trait EncodedTensorLease: Send + Sync + 'static {
     fn backing_path(&self) -> Option<&Path>;
     /// Returns the exact retained byte span when directly byte-addressable.
     fn encoded_bytes(&self) -> Option<&[u8]>;
+    /// Re-validates the admitted backing file identity, if the lease is file-backed.
+    fn validate_admitted(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 /// Type-erased neutral lease covering the checkpoint formats supported by oi-kit-inference.
@@ -209,6 +213,13 @@ impl EncodedTensorLease for CheckpointLease {
             Self::Safetensors(lease) => lease.encoded_bytes(),
             Self::Gguf(lease) => lease.encoded_bytes(),
             Self::Memory(lease) => lease.encoded_bytes(),
+        }
+    }
+
+    fn validate_admitted(&self) -> Result<(), StoreError> {
+        match self {
+            Self::Gguf(lease) => lease.validate_admitted(),
+            Self::Safetensors(_) | Self::Memory(_) => Ok(()),
         }
     }
 }
